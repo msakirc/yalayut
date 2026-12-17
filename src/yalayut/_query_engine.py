@@ -1,8 +1,21 @@
-"""query(task_ctx) -> ranked list[Artifact].
+"""query(task_ctx) -> ranked list[Artifact] of RELEVANT catalog entries.
 
 Hot read path. Vector cosine similarity of the task text embedding against
 every enabled artifact's stored embedding. yalayut owns the index; the
 intersect (Phase 3) calls query() and then decides exposure.
+
+Relevance gate. multilingual-e5 cosines are compressed: ANY task scores
+~0.75-0.86 against ANY artifact, so a raw-cosine threshold separates
+nothing (2026-12-15: every task, cron chores included, matched all 34
+entries; ``weather_check`` topped kdv_persist and a Django scaffold alike).
+What separates a real match is how far it stands out from this query's
+similarity to the catalog as a whole. So an artifact is returned only when
+its similarity beats the median over the WHOLE catalog (enabled or not —
+a stable sample) by ``RELEVANCE_MARGIN``. Calibrated on 64 labelled
+positives vs 400 real task texts (scripts/calibration/yalayut_relevance/):
+0.05 kept 41/64 positives and exposed 13/400 real tasks, ~12 of them
+genuinely relevant. Below ``MIN_BASELINE_SIZE`` entries the median is not a
+meaningful baseline: no gate, ``relevance`` stays None.
 
 Two entry points:
   query()    — production: embeds task text via src.memory.embeddings
@@ -12,6 +25,7 @@ Two entry points:
 from __future__ import annotations
 
 import math
+import statistics
 
 import aiosqlite
 
@@ -19,6 +33,8 @@ from yalayut.contracts import Artifact, IndexRow, TaskContext
 from yalayut.index import blob_to_embedding
 
 _DEFAULT_TOP_K = 12
+RELEVANCE_MARGIN: float = 0.05
+MIN_BASELINE_SIZE: int = 10
 
 
 def _cosine(a: list[float], b: list[float]) -> float:
@@ -50,7 +66,8 @@ def _load_manifest_fields(manifest_path: str | None) -> tuple[list, dict]:
         return [], {}
 
 
-def _to_artifact(row: IndexRow, score: float) -> Artifact:
+def _to_artifact(row: IndexRow, score: float,
+                 relevance: float | None = None) -> Artifact:
     intent_keywords, inputs_schema = _load_manifest_fields(row.manifest_path)
     return Artifact(
         artifact_id=row.id, name=row.name, name_original=row.name_original,
@@ -64,6 +81,7 @@ def _to_artifact(row: IndexRow, score: float) -> Artifact:
         env_status=row.env_status if row.env_status is not None else "ready",
         intent_keywords=intent_keywords,
         inputs_schema=inputs_schema,
+        relevance=relevance,
     )
 
 
@@ -73,15 +91,36 @@ async def query_db(
     query_embedding: list[float],
     top_k: int = _DEFAULT_TOP_K,
 ) -> list[Artifact]:
-    """Rank every enabled artifact by cosine similarity to query_embedding."""
-    cur = await db.execute(
-        "SELECT * FROM yalayut_index WHERE enabled = 1"
-    )
+    """Return enabled artifacts relevant to query_embedding, best first.
+
+    Relevance = cosine minus the median cosine over the whole catalog; only
+    entries at least ``RELEVANCE_MARGIN`` above it are returned (see module
+    docstring). Manifests are parsed only for the survivors.
+    """
+    cur = await db.execute("SELECT * FROM yalayut_index")
     rows = await cur.fetchall()
-    scored: list[Artifact] = []
+    await cur.close()
+    # Rows without a usable embedding (None, or the [0.0]*768 the migration
+    # stores when embedding failed) cosine to 0.0: they would drag the median
+    # down and loosen the gate, and cannot be matched semantically anyway.
+    embedded = []
     for r in rows:
         emb = blob_to_embedding(r["embedding"])
-        score = _cosine(query_embedding, emb)
+        if emb and any(emb):
+            embedded.append((r, _cosine(query_embedding, emb)))
+    baseline = (statistics.median(s for _, s in embedded)
+                if len(embedded) >= MIN_BASELINE_SIZE else None)
+    candidates = []
+    for r, score in embedded:
+        if not r["enabled"]:
+            continue
+        relevance = None if baseline is None else score - baseline
+        if relevance is not None and relevance < RELEVANCE_MARGIN:
+            continue
+        candidates.append((r, score, relevance))
+    candidates.sort(key=lambda c: c[1], reverse=True)
+    scored: list[Artifact] = []
+    for r, score, relevance in candidates[:top_k]:
         ir = IndexRow(
             id=r["id"], artifact_type=r["artifact_type"], kind=r["kind"],
             source=r["source"], owner=r["owner"], name=r["name"],
@@ -92,9 +131,8 @@ async def query_db(
             model_hint=r["model_hint"], enabled=bool(r["enabled"]),
             env_status=r["env_status"] if r["env_status"] is not None else "ready",
         )
-        scored.append(_to_artifact(ir, score))
-    scored.sort(key=lambda a: a.score, reverse=True)
-    return scored[:top_k]
+        scored.append(_to_artifact(ir, score, relevance))
+    return scored
 
 
 async def query(task_ctx: dict, top_k: int = _DEFAULT_TOP_K) -> list[Artifact]:

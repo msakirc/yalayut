@@ -176,6 +176,10 @@ class Artifact:
     env_status: str = "ready"
     intent_keywords: list[str] = field(default_factory=list)
     inputs_schema: dict[str, Any] = field(default_factory=dict)
+    # Cosine margin over this query's catalog-median similarity (see
+    # _query_engine). None when the catalog is too small to estimate the
+    # baseline — callers must treat that as "relevance unknown".
+    relevance: float | None = None
 
 
 @dataclass

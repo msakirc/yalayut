@@ -100,6 +100,12 @@ _DDL = [
       last_used_at TIMESTAMP
     )
     """,
+    # intersect.binding: write_bind_cache dedupes on (manifest, args) and
+    # lookup_bind_cache filters by manifest — both were full-table scans.
+    """
+    CREATE INDEX IF NOT EXISTS idx_yalayut_bind_cache_key
+      ON yalayut_bind_cache(manifest_id, bound_args_json)
+    """,
     """
     CREATE TABLE IF NOT EXISTS yalayut_mcp_processes (
       artifact_id INTEGER PRIMARY KEY REFERENCES yalayut_index(id),

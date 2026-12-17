@@ -7,7 +7,7 @@ name = "yalayut"
 version = "0.1.0"
 description = "Vetted catalog of external skills, web APIs and MCP servers, ranked for each task by embedding similarity."
 readme = "README.md"
-license = "MIT"
+license = "LicenseRef-PolyForm-Strict-1.0.0"
 authors = [{ name = "Sakir Cimen" }]
 keywords = ["mcp", "ai-agents", "skills", "tool-use", "semantic-search", "kutai"]
 classifiers = [
